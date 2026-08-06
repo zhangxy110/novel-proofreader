@@ -179,7 +179,13 @@ class IntegrityTracker:
 
     @staticmethod
     def _char_count(file_path: str) -> int:
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        # 用真实编码读取，避免 GB18030 等文件被强制 UTF-8 解码导致字符数失真
+        # 失真会使 record_step 的 10% 变化阈值误判，完整性保护失效
+        try:
+            encoding = detect_encoding(file_path)
+        except Exception:
+            encoding = "utf-8"
+        with open(file_path, "r", encoding=encoding, errors="replace") as f:
             return len(f.read())
 
 
@@ -193,7 +199,8 @@ def detect_encoding(file_path: str) -> str:
         with open(file_path, "rb") as f:
             raw = f.read(200_000)
         result = chardet.detect(raw)
-        encoding = result.get("encoding", "utf-8")
+        # chardet 可能返回 {"encoding": None}，需用 or 兜底，避免传 None 给 open()
+        encoding = result.get("encoding") or "utf-8"
         confidence = result.get("confidence", 0)
         # GB2312 / GBK 是 GB18030 的子集，统一升级到 GB18030，避免丢字
         if encoding and encoding.lower() in ("gb2312", "gbk", "ascii"):
@@ -234,7 +241,8 @@ def fix_encoding(file_path: str, encoding: str) -> str:
         print("[编码修复] 已移除 BOM 标记")
     text = text.replace("\ufffd", "").replace("\x00", "")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"\n{4,}", "\n\n\n", text)
+    # 仅压缩 6+ 连续换行（5+ 空行），保留作者有意的 3 空行场景分隔
+    text = re.sub(r"\n{6,}", "\n\n\n\n\n", text)
     print(f"[编码修复] 完成，字符数: {len(text)}")
     return text
 
@@ -263,11 +271,11 @@ def _load_ad_patterns(custom_path: Optional[str] = None) -> List[Tuple[str, str]
         (r"https?://\S+", "URL链接"),
         (r"www\.\S+\.(com|net|cn|org|cc|me|info)", "网址"),
         (r"更多(精彩|好看|热门).{0,10}(小说|内容)", "推广语"),
-        (r"请(关注|收藏|推荐|支持|订阅|分享)", "推广语"),
+        (r"^请(关注|收藏|推荐|支持|订阅|分享)", "推广语"),
         (r"求(收藏|推荐|月票|打赏|订阅|鲜花)", "推广语"),
         (r"(收藏|推荐|月票|打赏|订阅|鲜花).{0,3}本书", "推广语"),
         (r"(求|给).{0,2}(本书|作者).{0,3}(收藏|推荐|月票|打赏|订阅)", "推广语"),
-        (r"谢(谢|过).*(支持|收藏|推荐|打赏|月票)", "推广语"),
+        (r"^谢(谢|过).*(支持|收藏|推荐|打赏|月票)", "推广语"),
         (r"最新(章节|更新).{0,10}(最快|首发|抢先)", "网站标语"),
         (r"更新(最快|稳定|及时).{0,10}(小说|网站|阅读)", "网站标语"),
         (r"本章未完.*请(点击|翻页|继续)", "翻页提示"),
@@ -278,8 +286,8 @@ def _load_ad_patterns(custom_path: Optional[str] = None) -> List[Tuple[str, str]
         (r"(txt|TXT).*(下载|全集|全本|打包|精校|校对)", "下载提示"),
         (r"(下载|打包).*(txt|TXT|全集|全本)", "下载提示"),
         (r"本书.*(来自|转载|出自|来源)", "来源声明"),
-        (r"欢迎.*(读者|书友|朋友).*(阅读|光临|收藏)", "欢迎语"),
-        (r"(如果|若).*(喜欢|觉得不错).*(请|记得|帮忙)", "推广引导"),
+        (r"^欢迎.*(读者|书友|朋友).*(阅读|光临|收藏)", "欢迎语"),
+        (r"^(如果|若).*(喜欢|觉得不错).*(请|记得|帮忙)", "推广引导"),
         (r"^[=＝\-－\*·#＃~～＿_]{3,}$", "分隔线"),
         (r"^[\d\s\.\-,，、]+$", "纯数字行"),
         (r"^[^\u4e00-\u9fff\w]{5,}$", "纯符号行"),
@@ -362,6 +370,7 @@ def remove_ads(text: str, whitelist: Optional[set] = None,
     REPEAT_THRESHOLD = 5
     REPEAT_MAX_LEN = 30
     removed_count = 0
+    seen_norm = set()  # 已输出的归一化行，用于模糊重复保留首次出现
     i = 0
     while i < len(lines):
         stripped = lines[i].strip()
@@ -369,27 +378,52 @@ def remove_ads(text: str, whitelist: Optional[set] = None,
             cleaned_lines.append(lines[i]); i += 1; continue
         # 白名单保护
         if any(w in stripped for w in whitelist):
-            cleaned_lines.append(lines[i]); i += 1; continue
-        # 连续短行块广告检测：连续 3+ 短行(≤20字)含广告关键词 → 整块删除
+            cleaned_lines.append(lines[i])
+            seen_norm.add(_normalize_line(stripped))
+            i += 1; continue
+        # 连续短行块广告检测：连续 3+ 短行(≤20字)
         if len(stripped) <= 20 and i + 2 < len(lines):
             block = []
             j = i
-            while j < len(lines) and lines[j].strip() and len(lines[j].strip()) <= 20:
+            # 块收集遇白名单行终止，避免白名单保护行被连坐删除
+            while (j < len(lines) and lines[j].strip() and len(lines[j].strip()) <= 20
+                   and not any(w in lines[j].strip() for w in whitelist)):
                 block.append(lines[j])
                 j += 1
-            if len(block) >= 3 and any(re.search(p, b) for b in block for p, _ in ad_patterns):
-                removed_count += len(block)
-                i = j
-                continue
-        # 模糊重复行检测（归一化后相同）
+            if len(block) >= 3:
+                # 判定块中哪些行匹配广告
+                ad_line_idx = {idx for idx, b in enumerate(block)
+                               if any(re.search(p, b) for p, _ in ad_patterns)}
+                if ad_line_idx:
+                    # 广告行占比 ≥ 50% 才整块删除，避免连坐误删正常短对话
+                    if len(ad_line_idx) * 2 >= len(block):
+                        removed_count += len(block)
+                        i = j
+                        continue
+                    else:
+                        # 占比不足时只删广告行，保留正常行
+                        for idx, b in enumerate(block):
+                            if idx in ad_line_idx:
+                                removed_count += 1
+                            else:
+                                cleaned_lines.append(b)
+                                seen_norm.add(_normalize_line(b.strip()))
+                        i = j
+                        continue
+        # 模糊重复行检测（归一化后相同）：保留首次出现，仅删后续重复
         norm = _normalize_line(stripped)
         if (line_norm_counts.get(norm, 0) >= REPEAT_THRESHOLD
                 and len(stripped) <= REPEAT_MAX_LEN):
-            removed_count += 1; i += 1; continue
+            if norm in seen_norm:
+                removed_count += 1; i += 1; continue
+            # 首次出现，保留并记录，避免误删正常短对话重复
+            seen_norm.add(norm)
         # 精确广告 pattern 匹配（含通用格式模式：纯数字行、纯符号行）
         if any(re.search(p, stripped) for p, _ in patterns):
             removed_count += 1; i += 1; continue
-        cleaned_lines.append(lines[i]); i += 1
+        cleaned_lines.append(lines[i])
+        seen_norm.add(_normalize_line(stripped))
+        i += 1
     result = "\n".join(cleaned_lines)
     print(f"[广告过滤] 移除 {removed_count} 行广告（模糊匹配+跨行块检测+白名单）")
     return result
@@ -449,7 +483,8 @@ def split_into_chunks(text: str, chunk_size: int = 3000) -> List[Chunk]:
                                         content=content, char_count=len(content),
                                         is_continuation=not first_sub_chunk))
                     chunk_id += 1
-                    line_offset += content.count("\n") + 2
+                    # 延续子分片用 "" 拼接无 \n\n 分隔，偏移量 +0；首个子分片才 +2
+                    line_offset += content.count("\n") + (0 if not first_sub_chunk else 2)
                     sub_buf = [sp]; sub_chars = len(sp)
                     first_sub_chunk = False
                 else:
@@ -762,21 +797,28 @@ class ChineseTextCorrector:
             return {"target": text, "errors": [], "error_count": 0, "error_types": {}}
 
         try:
-            result = self.corrector.correct(text.strip())
+            # 保留段落首尾空白（缩进），仅对去空白后的正文纠错，避免缩进丢失
+            stripped_text = text.strip()
+            leading = text[:len(text) - len(text.lstrip())]
+            trailing = text[len(text.rstrip()):]
+            result = self.corrector.correct(stripped_text)
         except Exception as e:
             print(f"[中文纠错] 纠错异常: {e}")
             return {"target": text, "errors": [], "error_count": 0, "error_types": {}}
 
         if isinstance(result, dict):
-            target = result.get("target", text)
+            target = result.get("target", stripped_text)
             errors = result.get("errors", [])
         elif isinstance(result, (list, tuple)):
             # 某些模型返回 tuple: (target, errors)
-            target = result[0] if len(result) > 0 else text
+            target = result[0] if len(result) > 0 else stripped_text
             errors = result[1] if len(result) > 1 else []
         else:
-            target = str(result) if result else text
+            target = str(result) if result else stripped_text
             errors = []
+
+        # 拼回首尾空白，保持原文缩进
+        target = leading + target + trailing
 
         # 统计错误类型
         error_types = defaultdict(int)
@@ -995,7 +1037,15 @@ class LLMCorrector:
                     self._stats["api_calls"] += 1
                     self._stats["total_tokens"] += result.get("usage", {}).get("total_tokens", 0)
                 # 只去除尾部多余换行，保留头部空白（避免丢失段落缩进/分片边界格式）
-                return content.rstrip('\n')
+                stripped_content = content.rstrip('\n')
+                # 空响应保护：API 返回空内容（审核拦截/模型异常）时返回 None 触发 fallback，
+                # 避免 correct_text/_batch_correct 用 "" 替换原文导致整段正文丢失
+                if not stripped_content.strip():
+                    print("[LLM纠错] ⚠️ API 返回空内容，本块回退原文以保证内容完整")
+                    with self._stats_lock:
+                        self._stats["empty_response"] += 1
+                    return None
+                return stripped_content
 
             except Exception as e:
                 # 区分错误类型：认证错误不重试，限流指数退避，其他正常重试
@@ -1188,29 +1238,33 @@ class PunctuationCorrector:
         ',': '，', '.': '。', ';': '；', ':': '：',
         '?': '？', '!': '！', '(': '（', ')': '）',
         '[': '【', ']': '】', '{': '｛', '}': '｝',
-        '<': '《', '>': '》',
+        # 注意：< > 不自动转换：中文间 < > 常表示比较运算（年龄>18、a<b），
+        # 误转为《》风险高于书名号误用风险，改由 _fix_bracket_pairs 告警不配对的《》
         # 注意：引号（""''）不自动转换——自动判断左右引号方向容易出错，
         # 且中文小说中引号使用风格多样（弯引号/直引号），统一转换反而可能破坏原文风格。
     }
 
     # 省略号标准化（统一为中文标准双省略号 ……）
+    # 限定中文上下文（前面是中文/中文标点），避免误伤代码/URL/英文中的 ...
     ELLIPSIS_PATTERNS = [
-        (r'\.{4,}', '……'),     # 4 个及以上英文句点
-        (r'。{4,}', '……'),     # 4 个及以上中文句号
-        (r'\.{3}', '……'),      # 恰好 3 个英文句点（原先误转为单 …，非标准）
-        (r'。{3}', '……'),      # 恰好 3 个中文句号
+        (r'(?<=[\u4e00-\u9fff\u3000-\u303f])\.{4,}', '……'),     # 4 个及以上英文句点
+        (r'(?<=[\u4e00-\u9fff\u3000-\u303f])。{4,}', '……'),     # 4 个及以上中文句号
+        (r'(?<=[\u4e00-\u9fff\u3000-\u303f])\.{3}', '……'),      # 恰好 3 个英文句点
+        (r'(?<=[\u4e00-\u9fff\u3000-\u303f])。{3}', '……'),      # 恰好 3 个中文句号
     ]
 
     # 破折号标准化
+    # 限定中文上下文，避免误伤代码减号 a--b、命令行参数 --verbose
     DASH_PATTERNS = [
-        (r'-{2,}', '——'),        # 两个及以上连字符统一为破折号（避免 --- 与 -- 顺序导致 4 连字符残留）
-        (r'\u2014\u2014', '——'), # 双 em-dash
-        (r'——+', '——'),          # 多个破折号合并为两个
+        (r'(?<=[\u4e00-\u9fff\u3000-\u303f])-{2,}', '——'),        # 中文后连字符
+        (r'(?<=[\u4e00-\u9fff\u3000-\u303f])\u2014\u2014', '——'), # 双 em-dash
+        (r'——+', '——'),          # 多个破折号合并为两个（已存在的中文破折号）
     ]
 
     # 波浪号标准化
+    # 限定中文上下文，避免误伤 Markdown 删除线 ~~text~~
     TILDE_PATTERNS = [
-        (r'~~+', '～'),           # 多个波浪号
+        (r'(?<=[\u4e00-\u9fff\u3000-\u303f])~~+', '～'),           # 中文后多个波浪号
         (r'～{3,}', '～～'),      # 多个全角波浪号
     ]
 
@@ -1315,6 +1369,7 @@ class PunctuationCorrector:
                 is_cn_after = bool(re.match(r'[\u4e00-\u9fff\u3000-\u303f]', next_ch))
 
                 # HTML 标签保护：< 后面是字母或 / 时不转书名号，> 前面是字母或 / 时不转
+                # （< > 已从 CN_PUNCT_MAP 移除，此处保留以防外部扩展映射）
                 if ch == '<' and next_ch and re.match(r'[a-zA-Z/]', next_ch):
                     result.append(ch); i += 1; continue
                 if ch == '>' and prev_ch and re.match(r'[a-zA-Z/"\'\d]', prev_ch):
@@ -1327,15 +1382,25 @@ class PunctuationCorrector:
                         self._stats["中英标点转换"] += 1
                     else:
                         result.append(ch)
-                # 括号类 → 后面是中文就转换
-                elif ch in '([{<':
-                    if is_cn_after:
+                # 括号类：成对判断，避免混排时只转一侧产生混合括号
+                # 开括号：括号内首个非空字符为中文才转
+                elif ch in '([{':
+                    # 找到括号内首个非空字符
+                    inner_first = ''
+                    k = i + 1
+                    while k < len(text) and text[k] in ' \t':
+                        k += 1
+                    if k < len(text):
+                        inner_first = text[k]
+                    is_inner_cn = bool(re.match(r'[\u4e00-\u9fff\u3000-\u303f]', inner_first))
+                    if is_inner_cn and ch in self.CN_PUNCT_MAP:
                         result.append(self.CN_PUNCT_MAP[ch])
                         self._stats["中英标点转换"] += 1
                     else:
                         result.append(ch)
-                elif ch in ')]}>':
-                    if is_cn_before:
+                # 闭括号：前面是中文就转（与开括号配对一致性靠 _fix_bracket_pairs 告警兜底）
+                elif ch in ')]}':
+                    if is_cn_before and ch in self.CN_PUNCT_MAP:
                         result.append(self.CN_PUNCT_MAP[ch])
                         self._stats["中英标点转换"] += 1
                     else:
@@ -1362,7 +1427,8 @@ class PunctuationCorrector:
         """修正中英文标点混用问题（仅去重跨语言重复，不折叠作者强调用的叠用标点）"""
         # 中文句号后不应该紧跟英文句号（跨语言重复）
         text = re.sub(r'。\.', '。', text)
-        text = re.sub(r'\.。', '。', text)
+        # 英文句点+中文句号：排除数字前的小数点（如 3.。 中的 3. 是小数，不应删 . ）
+        text = re.sub(r'(?<!\d)\.。', '。', text)
         # 中文逗号后不应该有英文逗号（跨语言重复）
         text = re.sub(r'，,', '，', text)
         text = re.sub(r',，', '，', text)
@@ -1405,8 +1471,7 @@ class TextFormatter:
         # 5. 连续空格合并
         text = re.sub(r' {2,}', ' ', text)
 
-        # 6. 行首行尾空格清理
-        text = re.sub(r'^ +', '', text, flags=re.MULTILINE)
+        # 6. 行尾空格清理（保留行首缩进，避免破坏诗歌/书信/嵌套对话的排版）
         text = re.sub(r' +$', '', text, flags=re.MULTILINE)
 
         changed = len(text) - original_len
@@ -1418,14 +1483,29 @@ class TextFormatter:
 
     @staticmethod
     def _fullwidth_to_halfwidth_alnum(text: str) -> str:
-        """将全角字母数字转换为半角（保留中文标点不变）"""
+        """将全角字母数字转换为半角（保留中文标点不变）
+
+        仅转换被中文夹在中间的全角字符（前后为中文/中文标点），
+        避免误转独立的全角密码、编号、密语等（如"密码是ＡＢＣ１２３"）。
+        """
         result = []
-        for ch in text:
+        for i, ch in enumerate(text):
             code = ord(ch)
             # 仅转换全角字母 (Ａ-Ｚ ａ-ｚ) 和全角数字 (０-９)
             # 不触碰全角标点（，。：；！？（）等），避免撤销标点纠错步骤
-            if 0xFF10 <= code <= 0xFF19 or 0xFF21 <= code <= 0xFF3A or 0xFF41 <= code <= 0xFF5A:
-                result.append(chr(code - 0xFEE0))
+            is_fullwidth_alnum = (0xFF10 <= code <= 0xFF19 or
+                                  0xFF21 <= code <= 0xFF3A or
+                                  0xFF41 <= code <= 0xFF5A)
+            if is_fullwidth_alnum:
+                # 判断前后是否为中文/中文标点，仅在中英文混排语境下转半角
+                prev_ch = text[i - 1] if i > 0 else ''
+                next_ch = text[i + 1] if i < len(text) - 1 else ''
+                cn_ctx = re.compile(r'[\u4e00-\u9fff\u3000-\u303f]')
+                if (cn_ctx.match(prev_ch) or cn_ctx.match(next_ch)):
+                    result.append(chr(code - 0xFEE0))
+                else:
+                    # 前后都不是中文，保留全角原样（可能是密码/编号）
+                    result.append(ch)
             elif code == 0x3000:
                 result.append(' ')
             else:
@@ -1493,8 +1573,12 @@ def proofread_chunk(chunk_id: int, input_file: str, output_file: str,
             text = formatter.format(text)
             stats["format"] = formatter.get_stats()
 
-        with open(output_file, "w", encoding="utf-8") as f:
+        # 原子写入：先写临时文件再 rename，避免崩溃时产生不完整输出文件
+        # 断点续传 resume 模式可能跳过不完整文件，原子写入确保要么完整要么不存在
+        tmp_file = output_file + ".tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
             f.write(text)
+        os.replace(tmp_file, output_file)
 
         return {"chunk_id": chunk_id, "status": "done", "chars": len(text), "stats": stats}
 
@@ -1529,15 +1613,28 @@ def process_chunks_parallel(chunks_dir: Path, max_workers: int = 3,
         print("[并行校对] 没有找到分片文件")
         return {"succeeded": [], "failed": []}
 
-    # 断点续传：跳过已完成的分片（out/ 目录中存在非空输出文件）
+    # 断点续传：跳过已完成的分片（out/ 目录中存在完整输出文件）
     skipped_chunks: List[int] = []
     if resume:
         pending_files = []
         for cf in chunk_files:
             chunk_id = int(cf.stem)
             output_file = out_dir / cf.name
+            # 不仅检查 size>0，还校验完整性：输出字符数应 ≥ 输入的 50%
+            # 避免崩溃时写了一半的文件被误判为已完成，导致合并后缺内容
             if output_file.exists() and output_file.stat().st_size > 0:
-                skipped_chunks.append(chunk_id)
+                try:
+                    input_size = cf.stat().st_size
+                    output_size = output_file.stat().st_size
+                    # 输出至少为输入的 50%（纠错后通常长度相近或略短）
+                    if output_size >= input_size * 0.5:
+                        skipped_chunks.append(chunk_id)
+                    else:
+                        print(f"[断点续传] ⚠️ 分片 {chunk_id} 输出不完整"
+                              f"（输入 {input_size} → 输出 {output_size}），重新处理")
+                        pending_files.append(cf)
+                except Exception:
+                    pending_files.append(cf)
             else:
                 pending_files.append(cf)
         chunk_files = pending_files
@@ -1878,7 +1975,7 @@ class ChapterIncrementalChecker:
             print(f"[章节增量] 保存章节哈希失败: {e}")
 
     def merge_chapters(self, original_chapters: List[Tuple[str, str]],
-                       changed_chapters_dict: Dict[str, str]) -> str:
+                       changed_chapters_dict: Any) -> str:
         """合并校错结果
 
         将原始章节列表与已校对的章节合并：changed_chapters_dict 中的章节
@@ -1886,19 +1983,27 @@ class ChapterIncrementalChecker:
 
         Args:
             original_chapters: 原始章节列表 [(标题, 正文), ...]
-            changed_chapters_dict: {标题: 纠错后正文} 已校对章节的字典
+            changed_chapters_dict: 已校对章节的字典
+                - 按章节索引（int）为 key（推荐，避免重复标题覆盖）
+                - 兼容按标题（str）为 key（旧格式）
 
         Returns:
             合并后的完整文本
         """
         parts: List[str] = []
-        for title, body in original_chapters:
-            corrected = changed_chapters_dict.get(title, body)
+        for idx, (title, body) in enumerate(original_chapters):
+            # 优先按索引查找（避免重复标题覆盖），兼容按标题查找（旧格式）
+            corrected = changed_chapters_dict.get(idx,
+                        changed_chapters_dict.get(title, body))
             if title:
                 # 确保标题和正文之间有且仅有一个换行符
                 # 纠错器可能去除正文开头的换行符，导致标题和正文挤在同一行
                 if not corrected.startswith('\n'):
                     corrected = '\n' + corrected
+                # 保证正文末尾有换行，使下一章标题位于行首
+                # 避免下次增量运行章节识别失败（级联内容错乱）
+                if not corrected.endswith('\n'):
+                    corrected = corrected + '\n'
                 parts.append(title + corrected)
             else:
                 # 卷首内容（无标题）
@@ -2236,7 +2341,13 @@ def proofread(input_path: str, output_path: str,
     if not skip_ad_remove:
         print("\n>>> 步骤 2/6: 广告内容过滤")
         ad_whitelist_set = _load_ad_whitelist(ad_whitelist)
+        pre_ad_len = len(text)
         text = remove_ads(text, whitelist=ad_whitelist_set, custom_path=ad_patterns_file)
+        # 空文本保护：广告过滤后文本急剧缩短（<30%）可能规则过宽，回退到过滤前
+        if pre_ad_len > 0 and len(text.strip()) < pre_ad_len * 0.3:
+            print(f"[警告] 广告过滤后文本急剧缩短（{pre_ad_len} → {len(text)} 字符），"
+                  f"可能规则过宽，回退到过滤前文本")
+            text = original_text if 'original_text' in dir() else text
         if not skip_backup:
             tracker.record_step("ads_removed", text, prev_step="encoding_fixed")
     else:
@@ -2260,51 +2371,52 @@ def proofread(input_path: str, output_path: str,
                 except Exception:
                     changed_titles = []
             if not changed_titles:
-                # 首次运行或无变化清单：校对全部章节
-                changed_titles = [t for t, _ in chapters if t]
-            changed_chapters = [(t, b) for t, b in chapters if t in changed_titles]
+                # 首次运行或无变化清单：校对全部章节（含空标题卷首，避免漏校）
+                changed_titles = [t for t, _ in chapters]
+            changed_title_set = set(changed_titles)
+            # 用章节索引作为 key，避免重复标题（多卷都有"第一章"）导致后章覆盖前章
+            changed_chapters = [(idx, t, b) for idx, (t, b) in enumerate(chapters)
+                                if t in changed_title_set]
             if not changed_chapters:
-                changed_chapters = [(t, b) for t, b in chapters if t]
+                changed_chapters = [(idx, t, b) for idx, (t, b) in enumerate(chapters)]
             print(f"[章节增量] 需校对 {len(changed_chapters)}/{len(chapters)} 章: "
-                  f"{[t[:20] for t, _ in changed_chapters[:5]]}")
+                  f"{[t[:20] for _, t, _ in changed_chapters[:5]]}")
 
             # 逐章校对变化章节，未变化章节保留原文
-            corrected_dict: Dict[str, str] = {}
-            for ci, (title, body) in enumerate(changed_chapters):
+            # 用章节索引作为 key，避免重复标题导致正文被错误覆盖
+            corrected_dict: Dict[int, str] = {}
+            for ci, (idx, title, body) in enumerate(changed_chapters):
                 print(f"[章节增量] 校对第 {ci + 1}/{len(changed_chapters)} 章: {title[:30]}")
-                corrected_body, _ = _apply_corrections(
-                    body, model=model, custom_confusion=custom_confusion,
-                    proper_name_path=proper_name_path,
-                    language_model_path=language_model_path,
-                    llm_api_base=llm_api_base, llm_api_key=llm_api_key,
-                    llm_model_name=llm_model_name,
-                    llm_context_window=llm_context_window,
-                    llm_temperature=llm_temperature,
-                    skip_spellcheck=skip_spellcheck,
-                    skip_punctuation=skip_punctuation,
-                    skip_format=skip_format,
-                )
-                corrected_dict[title] = corrected_body
+                try:
+                    corrected_body, _ = _apply_corrections(
+                        body, model=model, custom_confusion=custom_confusion,
+                        proper_name_path=proper_name_path,
+                        language_model_path=language_model_path,
+                        llm_api_base=llm_api_base, llm_api_key=llm_api_key,
+                        llm_model_name=llm_model_name,
+                        llm_context_window=llm_context_window,
+                        llm_temperature=llm_temperature,
+                        skip_spellcheck=skip_spellcheck,
+                        skip_punctuation=skip_punctuation,
+                        skip_format=skip_format,
+                    )
+                except Exception as e:
+                    # 单章纠错失败时回退原文，避免整个流程崩溃无输出
+                    print(f"[章节增量] ⚠️ 第 {idx + 1} 章纠错失败，使用原始内容: {e}")
+                    corrected_body = body
+                corrected_dict[idx] = corrected_body
 
-            # 合并：未变化章节保留原文，变化章节使用纠错结果
+            # 合并：未变化章节保留原文，变化章节使用纠错结果（按索引匹配）
             text = chapter_checker.merge_chapters(chapters, corrected_dict)
 
             # 校对成功完成，保存章节哈希（崩溃后下次可重新校对）
             # 使用编码修复后的原始文本（非纠错后）计算哈希，与 check_incremental() 一致
             chapter_checker.save_hashes(original_text)
 
-            # 记录中间步骤到 IntegrityTracker（否则 final 步骤的 prev_step 引用不存在）
-            # _apply_corrections 是纯文本处理，不操作 tracker，需在此补充
-            if not skip_backup:
-                if not skip_spellcheck:
-                    prev = "ads_removed" if not skip_ad_remove else "encoding_fixed"
-                    tracker.record_step("spellchecked", text, prev_step=prev)
-                if not skip_punctuation:
-                    prev = "spellchecked" if not skip_spellcheck else ("ads_removed" if not skip_ad_remove else "encoding_fixed")
-                    tracker.record_step("punctuation_fixed", text, prev_step=prev)
-                if not skip_format:
-                    prev = "punctuation_fixed" if not skip_punctuation else ("spellchecked" if not skip_spellcheck else ("ads_removed" if not skip_ad_remove else "encoding_fixed"))
-                    tracker.record_step("formatted", text, prev_step=prev)
+            # 注意：章节增量路径中 _apply_corrections 一次性完成全部纠错，
+            # 不暴露中间状态。这里只记录最终合并结果，避免记录虚假中间步骤
+            # 导致 diff 报告显示空 diff 误导用户。
+            # 完整性校验在下方 final 步骤统一记录。
 
             # 应用自定义替换规则（校对完成后、输出前）
             text = apply_replace_rules(text, replace_rules)
@@ -2316,15 +2428,9 @@ def proofread(input_path: str, output_path: str,
             # 完整性校验
             print("\n>>> 步骤 6/6: 完整性校验")
             if not skip_backup:
-                # 根据实际执行的最后一个校对步骤计算 prev_step（与非分片模式一致）
-                if not skip_format:
-                    prev_final = "formatted"
-                elif not skip_punctuation:
-                    prev_final = "punctuation_fixed"
-                elif not skip_spellcheck:
-                    prev_final = "spellchecked"
-                else:
-                    prev_final = "encoding_fixed"
+                # 章节增量路径的 prev_step 指向 ads_removed（或 encoding_fixed）
+                # 因为中间步骤未单独记录（_apply_corrections 一次性完成）
+                prev_final = "ads_removed" if not skip_ad_remove else "encoding_fixed"
                 tracker.record_step("final", text, prev_step=prev_final)
                 tracker.save_hashes()
                 tracker.generate_report(output_path)
@@ -2888,6 +2994,9 @@ def check_incremental(input_path: str, work_dir: str) -> bool:
     try:
         encoding = detect_encoding(input_path)
         raw_text = fix_encoding(input_path, encoding)
+        # 与 proofread() 保持一致：都做繁简转换后再算哈希
+        # 否则含繁体字的文件两次哈希基准不一致，增量模式每次都全量校对
+        raw_text = convert_traditional_to_simplified(raw_text)
     except Exception:
         with open(input_path, "r", encoding="utf-8", errors="replace") as f:
             raw_text = f.read()

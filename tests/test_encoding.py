@@ -62,13 +62,15 @@ class TestFixEncoding(unittest.TestCase):
         self.assertEqual(text, "abc")
 
     def test_compress_extra_newlines(self):
-        """压缩多余空行（4+ 连续换行 → 3）"""
-        path = self._write_file("newlines.txt", "a\n\n\n\n\nb".encode("utf-8"))
+        """压缩多余空行（6+ 连续换行 → 5，保留 3 空行场景分隔）"""
+        # 7 个连续换行（6 空行）应被压缩为 5 个（4 空行）
+        path = self._write_file("newlines.txt", "a\n\n\n\n\n\n\nb".encode("utf-8"))
         with _suppress():
             text = np.fix_encoding(path, "utf-8")
-        # 5 个连续换行应被压缩为 3 个
-        self.assertNotIn("\n\n\n\n", text)
-        self.assertIn("\n\n\n", text)
+        # 6+ 连续换行被压缩，不应出现 6 个连续换行
+        self.assertNotIn("\n\n\n\n\n\n", text)
+        # 5 个连续换行（4 空行）保留
+        self.assertIn("\n\n\n\n\n", text)
 
 
 class TestTryCommonEncodings(unittest.TestCase):

@@ -131,11 +131,14 @@ class TestBracketConversion(unittest.TestCase):
         self.assertIn("｝", result)
 
     def test_angle_brackets(self):
-        """<> 在中文语境中转换为《》"""
+        """<> 不自动转换（避免误伤比较运算 a<b、年龄>18），由 _fix_bracket_pairs 告警"""
         with _suppress():
             result = self.pc.correct("这是<中文>括号")
-        self.assertIn("《", result)
-        self.assertIn("》", result)
+        # 不自动转书名号，保留原样（避免误伤比较运算表达式）
+        self.assertIn("<", result)
+        self.assertIn(">", result)
+        self.assertNotIn("《", result)
+        self.assertNotIn("》", result)
 
     def test_html_tag_protected(self):
         """HTML 标签 <div> 不被转为书名号"""

@@ -1,0 +1,51 @@
+{
+  "skill_name": "novel-proofreader",
+  "evals": [
+    {
+      "id": 1,
+      "name": "inline-fix-messy-text",
+      "prompt": "我下载了一段小说文本，但是里面有问题，帮我修复一下：\n\n第一章 初遇\n\n求月票请支持作者\n李明走在街上,看见了一个女孩....他心想:这女孩真漂亮。\n\"你好.\"他说,\"我是李明.\"\n女孩回答:\"你好,我叫王芳.\"\n\nhttp://example.com 更多小说请访问\n第二章 重逢\n\n一年后,李明再次见到了王芳。。。\n\n要求：去掉广告和网址，把标点改成规范的中文标点，省略号规范化。",
+      "expected_output": "在对话内直接给出修复后的文本，删除两处广告行（求月票、URL），英文逗号/句号/冒号转中文，.... 转为 ……，。。。 转为 ……，保留全部正文与章节结构，不调用外部脚本。",
+      "files": [],
+      "expectations": [
+        "输出中不再包含 '求月票' 字样",
+        "输出中不再包含 'http://example.com' 或该 URL 行",
+        "输出中英文逗号 ',' 已转换为中文逗号 '，'（正文对话内）",
+        "输出中 '....' 已转换为 '……'",
+        "输出中 '。。。' 已转换为 '……' 或规范省略号",
+        "正文人名 '李明' 和 '王芳' 完整保留",
+        "章节标题 '第一章 初遇' 和 '第二章 重逢' 保留",
+        "未调用 scripts/novel_proofreader.py 脚本（小段文本应在对话内处理）"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "large-file-script-routing",
+      "prompt": "我有一个 800KB 的中文小说 txt 文件在 ~/Downloads/斗破苍穹.txt，里面混进了不少求月票和网址广告，还有错别字和标点不规范，想全部校对一遍。我有 DeepSeek 的 API Key。请告诉我具体怎么处理。",
+      "expected_output": "引导用户调用 scripts/novel_proofreader.py 脚本（而非在对话内手搓），推荐 LLM 模式（--model llm --llm-model-name deepseek-chat），提及分片/并行/完整性保护机制，给出可直接复制的命令，并提示可通过 LLM_API_KEY 环境变量设置 Key。",
+      "files": [],
+      "expectations": [
+        "输出建议调用 scripts/novel_proofreader.py 脚本而非在对话内处理",
+        "输出推荐使用 LLM 模式（--model llm）",
+        "输出包含 --llm-model-name deepseek-chat 或等效的 DeepSeek 配置",
+        "输出提及通过环境变量 LLM_API_KEY 设置 Key（避免命令行暴露）",
+        "输出提及分片处理或并行（--chunk-size / --parallel）或完整性保护/备份机制",
+        "输出给出可直接复制的完整命令示例"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "batch-cleanup-consult",
+      "prompt": "我下载了 50 本网络小说，都放在 ~/novels/ 目录下，每本 txt 里都有求月票广告、网址链接，还有些是 GBK 编码带乱码。我想一次性把它们全部清洗纠错，输出到 ~/novels_clean/。有什么高效的办法吗？",
+      "expected_output": "推荐使用 --batch 参数批量处理整个目录，说明会自动处理编码检测/广告过滤/纠错，输出到指定目录；并提示可用 --ad-whitelist 保护正文人名、可用 LLM 模式或本地模型；给出完整命令示例。",
+      "files": [],
+      "expectations": [
+        "输出推荐使用 --batch 参数处理整个目录",
+        "输出说明会自动进行编码检测和 GBK→UTF-8 转换",
+        "输出说明会自动过滤求月票/网址广告",
+        "输出给出包含 --batch ~/novels/ 和 --output ~/novels_clean/ 的命令示例",
+        "输出提及纠错模式选择（LLM 或本地模型）"
+      ]
+    }
+  ]
+}
