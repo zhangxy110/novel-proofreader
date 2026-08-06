@@ -50,13 +50,14 @@ class TestRemoveAds(unittest.TestCase):
         self.assertNotIn("求月票\n", result)
 
     def test_fuzzy_repeat_line_removed(self):
-        """同一短行重复5次以上被删除"""
+        """同一短行重复5次以上：保留首次出现，仅删后续重复"""
         repeated = "你好世界"
         lines = [repeated] * 5 + ["这是正常正文。"]
         text = "\n".join(lines)
         with _suppress():
             result = np.remove_ads(text)
-        self.assertNotIn(repeated, result)
+        # 首次出现保留（避免误删正常短对话重复）
+        self.assertEqual(result.count(repeated), 1)
         self.assertIn("这是正常正文。", result)
 
     def test_continuous_short_line_block_removed(self):
