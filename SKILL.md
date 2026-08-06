@@ -84,8 +84,9 @@ description: >
 ### 直接调用脚本（本地模型模式）
 
 ```bash
-# 安装依赖
-pip install chardet pycorrector autocorrect-py --break-system-packages
+# 安装依赖（建议在虚拟环境中安装，避免污染系统 Python）
+python -m venv .venv && source .venv/bin/activate
+pip install chardet pycorrector autocorrect-py
 
 # 运行校对（从 SKILL 目录执行）
 python scripts/novel_proofreader.py <输入文件> -o <输出文件>
@@ -149,7 +150,7 @@ python scripts/novel_proofreader.py <输入文件> --no-spellcheck --no-punctuat
 | `--no-punctuation` | 跳过标点符号纠错步骤 |
 | `--no-format` | 跳过排版格式化步骤 |
 | `--no-backup` | 跳过备份步骤（不推荐） |
-| `--model` | 纠错模型：`macbert`（默认/CPU）、`t5`、`kenlm`（轻量/CPU）、`qwen2.5`/`qwen3`/`gpt`（需 GPU，自动回退 MacBERT）、`llm`（大语言模型 API） |
+| `--model` | 纠错模型：`macbert`（默认/CPU）、`t5`、`kenlm`（轻量/CPU）、`qwen2.5`/`qwen3`/`gpt`（当前未实现本地加载，自动回退 MacBERT）、`llm`（大语言模型 API，推荐高精度） |
 | `--chunk-size` | 分片大小（字符数，默认 3000，最小 100） |
 | `--parallel` | 并行处理分片数（默认 3，最小 1；本地模型自动降为 1） |
 | `--custom-confusion` | 自定义混淆集文件路径（专有名词白名单） |
@@ -167,6 +168,9 @@ python scripts/novel_proofreader.py <输入文件> --no-spellcheck --no-punctuat
 | `--ad-patterns-file` | 自定义广告模式文件（每行 `正则\t描述`，#开头为注释） |
 | `--name-table` | 角色名/地名保护表文件（每行一个，防止被误纠） |
 | `--check-names` | 启用角色名一致性检查（检测全文中编辑距离为1的相似人名） |
+| `--keep-blank-lines` | 保留大段空行：不把连续 4+ 换行折叠为 2 个空行（默认折叠） |
+| `--keep-separators` | 保留装饰分隔线（——、===、*** 等），默认当作广告分隔删除 |
+| `--no-residual-check` | 关闭质量评分的残留错别字二次检测（默认开启；大文件可关闭提速） |
 | `--incremental` | 增量校对：按章节哈希比对，只校对有变化的章节 |
 | `--resume` | 断点续传：跳过已完成的分片，从中断处继续 |
 | `--batch` | 批量处理：指定目录，处理其中所有 .txt 文件 |

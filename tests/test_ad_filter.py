@@ -50,14 +50,25 @@ class TestRemoveAds(unittest.TestCase):
         self.assertNotIn("求月票\n", result)
 
     def test_fuzzy_repeat_line_removed(self):
-        """同一短行重复5次以上被删除"""
+        """重复5次以上的短行：命中广告正则才删，合法重复短行（如'你好世界'）保留"""
+        # 合法重复短行：不命中任何广告正则 → 应保留（C 修复后不再误删）
         repeated = "你好世界"
-        lines = [repeated] * 5 + ["这是正常正文。"]
-        text = "\n".join(lines)
+        long_line = "这是正常正文内容，超过二十个字符所以不会被短行块检测删除。"
+        text = "\n".join([repeated] * 5 + [long_line])
+        with _suppress():
+            result = np.remove_ads(text)
+        self.assertIn(repeated, result)
+        self.assertIn(long_line, result)
+
+    def test_fuzzy_repeat_ad_line_removed(self):
+        """重复5次以上且命中广告正则的短行仍被删除"""
+        repeated = "求月票"  # 命中广告正则
+        long_line = "这是正常正文内容，超过二十个字符所以不会被短行块检测删除。"
+        text = "\n".join([repeated] * 5 + [long_line])
         with _suppress():
             result = np.remove_ads(text)
         self.assertNotIn(repeated, result)
-        self.assertIn("这是正常正文。", result)
+        self.assertIn(long_line, result)
 
     def test_continuous_short_line_block_removed(self):
         """连续短行块广告检测：3+ 短行含广告关键词整块删除"""

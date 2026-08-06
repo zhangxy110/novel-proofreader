@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -111,14 +112,16 @@ class IntegrityTracker:
         print(f"[内容保护] SHA256: {hash_val[:16]}... 字符数: {self.hashes['original']['char_count']}")
         return str(backup_path)
 
-    def record_step(self, step_name: str, text: str, prev_step: str = "original") -> str:
+    def record_step(self, step_name: str, text: str, prev_step: str = "original",
+                    stats: Optional[Dict[str, Any]] = None) -> str:
         step_file = self.backup_dir / f"{step_name}.txt"
         with open(step_file, "w", encoding="utf-8") as f:
             f.write(text)
         hash_val = self._sha256_file(step_file)
         char_count = len(text)
         self.hashes[step_name] = {"path": str(step_file), "sha256": hash_val, "char_count": char_count,
-                                   "para_count": len(text.split("\n\n")) if text else 0}
+                                   "para_count": len(text.split("\n\n")) if text else 0,
+                                   "stats": stats or {}}
         if prev_step in self.hashes:
             prev_chars = self.hashes[prev_step]["char_count"]
             if prev_chars > 0:
@@ -220,7 +223,7 @@ def _try_common_encodings(file_path: str) -> str:
     return "utf-8"
 
 
-def fix_encoding(file_path: str, encoding: str) -> str:
+def fix_encoding(file_path: str, encoding: str, collapse_newlines: bool = True) -> str:
     try:
         with open(file_path, "r", encoding=encoding) as f:
             text = f.read()
@@ -234,7 +237,9 @@ def fix_encoding(file_path: str, encoding: str) -> str:
         print("[编码修复] 已移除 BOM 标记")
     text = text.replace("\ufffd", "").replace("\x00", "")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"\n{4,}", "\n\n\n", text)
+    # 连续 4+ 换行折叠为 2 个空行；可用 --keep-blank-lines 关闭（保留作者大段留白）
+    if collapse_newlines:
+        text = re.sub(r"\n{4,}", "\n\n\n", text)
     print(f"[编码修复] 完成，字符数: {len(text)}")
     return text
 
@@ -339,7 +344,8 @@ def _normalize_line(line: str) -> str:
 
 
 def remove_ads(text: str, whitelist: Optional[set] = None,
-               custom_path: Optional[str] = None) -> str:
+               custom_path: Optional[str] = None,
+               remove_separators: bool = True) -> str:
     patterns = _load_ad_patterns(custom_path=custom_path)
     # 分类模式：广告专用模式用于块检测，通用格式模式仅用于单行匹配
     # 避免纯数字行/纯符号行触发块检测导致正文误删
@@ -347,6 +353,8 @@ def remove_ads(text: str, whitelist: Optional[set] = None,
     for p, desc in patterns:
         if desc in ("纯数字行", "纯符号行"):
             continue  # 通用格式模式不参与块检测
+        if not remove_separators and desc == "分隔线":
+            continue  # --keep-separators：保留作者用于场景分隔的装饰线
         ad_patterns.append((p, desc))
     whitelist = whitelist or set()
     lines = text.split("\n")
@@ -381,13 +389,16 @@ def remove_ads(text: str, whitelist: Optional[set] = None,
                 removed_count += len(block)
                 i = j
                 continue
-        # 模糊重复行检测（归一化后相同）
+        # 模糊重复行检测（归一化后相同）：仅当该行同时命中广告正则才删，
+        # 避免误删"（本章完）"等合法重复短行（这些行不匹配任何广告 pattern）
         norm = _normalize_line(stripped)
         if (line_norm_counts.get(norm, 0) >= REPEAT_THRESHOLD
-                and len(stripped) <= REPEAT_MAX_LEN):
+                and len(stripped) <= REPEAT_MAX_LEN
+                and any(re.search(p, stripped) for p, _ in ad_patterns)):
             removed_count += 1; i += 1; continue
-        # 精确广告 pattern 匹配（含通用格式模式：纯数字行、纯符号行）
-        if any(re.search(p, stripped) for p, _ in patterns):
+        # 精确广告 pattern 匹配（仅用广告专用模式，避免"纯数字行/纯符号行"
+        # 这类通用格式模式对单行误删，例如页码、年份、分隔线、数字表格行）
+        if any(re.search(p, stripped) for p, _ in ad_patterns):
             removed_count += 1; i += 1; continue
         cleaned_lines.append(lines[i]); i += 1
     result = "\n".join(cleaned_lines)
@@ -530,6 +541,7 @@ class ChineseTextCorrector:
     # key = (model_name, custom_confusion, proper_name_path, language_model_path)
     # value = {"model": model_obj, "type": model_type_str}
     _MODEL_CACHE: Dict[tuple, Dict[str, Any]] = {}
+    _MODEL_CACHE_LOCK = threading.Lock()  # 保护模型缓存的并发写入（proofread_chunk 可被外部并行调用）
 
     def __init__(self, model: str = "macbert",
                  custom_confusion: Optional[str] = None,
@@ -573,7 +585,7 @@ class ChineseTextCorrector:
             self._pycorrector = pycorrector
         except ImportError:
             print("[中文纠错] pycorrector 未安装，纠错功能不可用")
-            print("[中文纠错] 安装命令: pip install pycorrector --break-system-packages")
+            print("[中文纠错] 安装命令（建议在虚拟环境中）: pip install pycorrector")
             self._initialized = True
             return
 
@@ -634,7 +646,8 @@ class ChineseTextCorrector:
             return cached["model"], cached["type"]
         model, mtype = loader_fn()
         if model is not None:
-            ChineseTextCorrector._MODEL_CACHE[cache_key] = {"model": model, "type": mtype}
+            with ChineseTextCorrector._MODEL_CACHE_LOCK:
+                ChineseTextCorrector._MODEL_CACHE[cache_key] = {"model": model, "type": mtype}
         return model, mtype
 
     def _try_load_macbert(self, kwargs):
@@ -709,7 +722,8 @@ class ChineseTextCorrector:
             try:
                 from pycorrector import MacBertCorrector
                 m = MacBertCorrector("shibing624/macbert4csc-base-chinese", **kwargs)
-                print(f"[中文纠错] GPT 模型需 GPU 环境，回退到 MacBERT")
+                print(f"[中文纠错] 注意: 请求的本地模型 '{self.model_name}' 当前未实现，"
+                      f"已回退到 MacBERT 本地模型（如需更高精度可用 --model llm 接入大模型 API）")
                 return m, "macbert"
             except Exception:
                 return self._load_kenlm_fallback(kwargs)
@@ -1235,7 +1249,7 @@ class PunctuationCorrector:
             print("[标点纠错] ✓ AutoCorrect 引擎加载成功")
         except ImportError:
             print("[标点纠错] AutoCorrect 未安装，使用内置规则")
-            print("[标点纠错] 安装命令: pip install autocorrect-py --break-system-packages")
+            print("[标点纠错] 安装命令（建议在虚拟环境中）: pip install autocorrect-py")
 
     def correct(self, text: str) -> str:
         """执行标点纠错，返回纠正后的文本"""
@@ -1452,10 +1466,17 @@ def proofread_chunk(chunk_id: int, input_file: str, output_file: str,
                     llm_model_name: str = "deepseek-chat",
                     language_model_path: Optional[str] = None,
                     llm_context_window: int = 16000,
-                    llm_temperature: float = 0.1) -> Dict[str, Any]:
+                    llm_temperature: float = 0.1,
+                    spell_corrector: Optional[Any] = None,
+                    punct_corrector: Optional[Any] = None,
+                    formatter: Optional[Any] = None) -> Dict[str, Any]:
     """
     校对单个分片。
     返回 {"chunk_id": int, "status": "done"|"error", "stats": {...}, "error_msg": str}
+
+    可通过 spell_corrector / punct_corrector / formatter 传入预构建实例复用
+    （分片并行场景下避免每个分片重复初始化、重复 import、重复打印提示）。
+    为 None 时按原逻辑现建实例（保持向后兼容，可直接独立调用）。
     """
     try:
         with open(input_file, "r", encoding="utf-8") as f:
@@ -1469,27 +1490,30 @@ def proofread_chunk(chunk_id: int, input_file: str, output_file: str,
 
         # 步骤 a：中文错别字纠错（pycorrector）
         if not skip_spellcheck:
-            corrector = ChineseTextCorrector(
-                model=model, custom_confusion=custom_confusion,
-                proper_name_path=proper_name_path,
-                language_model_path=language_model_path,
-                llm_api_base=llm_api_base, llm_api_key=llm_api_key,
-                llm_model_name=llm_model_name,
-                llm_context_window=llm_context_window,
-                llm_temperature=llm_temperature,
-            )
-            text = corrector.correct_text(text)
-            stats["spell"] = corrector.get_stats()
+            if spell_corrector is None:
+                spell_corrector = ChineseTextCorrector(
+                    model=model, custom_confusion=custom_confusion,
+                    proper_name_path=proper_name_path,
+                    language_model_path=language_model_path,
+                    llm_api_base=llm_api_base, llm_api_key=llm_api_key,
+                    llm_model_name=llm_model_name,
+                    llm_context_window=llm_context_window,
+                    llm_temperature=llm_temperature,
+                )
+            text = spell_corrector.correct_text(text)
+            stats["spell"] = spell_corrector.get_stats()
 
         # 步骤 b：标点纠错
         if not skip_punctuation:
-            punct_corrector = PunctuationCorrector()
+            if punct_corrector is None:
+                punct_corrector = PunctuationCorrector()
             text = punct_corrector.correct(text)
             stats["punctuation"] = punct_corrector.get_stats()
 
         # 步骤 c：排版格式化
         if not skip_format:
-            formatter = TextFormatter()
+            if formatter is None:
+                formatter = TextFormatter()
             text = formatter.format(text)
             stats["format"] = formatter.get_stats()
 
@@ -1545,7 +1569,7 @@ def process_chunks_parallel(chunks_dir: Path, max_workers: int = 3,
         logger.info(f"断点续传: 跳过 {len(skipped_chunks)} 个，待处理 {len(chunk_files)} 个")
         if not chunk_files:
             print("[断点续传] 所有分片已完成，无需重新校对")
-            return {"succeeded": sorted(skipped_chunks), "failed": []}
+            return {"succeeded": sorted(skipped_chunks), "failed": [], "spelling_stats": {}}
 
     # 本地模型（macbert/t5/kenlm 等）加载耗内存且 transformers 不保证线程安全，
     # 多线程会重复加载 N 份模型实例（MacBERT ~500MB/份）并存在并发风险。
@@ -1556,6 +1580,23 @@ def process_chunks_parallel(chunks_dir: Path, max_workers: int = 3,
               f"并行数由 {max_workers} 降为 1（LLM 模式可恢复并行）")
         effective_workers = 1
     print(f"[并行校对] 共 {len(chunk_files)} 个分片，并行数: {effective_workers}")
+
+    # 预构建纠错器实例并在各分片间复用，避免每个分片重复初始化、
+    # 重复 import、重复打印加载提示。本地模型已强制串行（线程安全），
+    # LLM 模式的 API 客户端内部带锁，故可安全共享。
+    shared_spell_corrector = None
+    if not skip_spellcheck:
+        shared_spell_corrector = ChineseTextCorrector(
+            model=model, custom_confusion=custom_confusion,
+            proper_name_path=proper_name_path,
+            language_model_path=language_model_path,
+            llm_api_base=llm_api_base, llm_api_key=llm_api_key,
+            llm_model_name=llm_model_name,
+            llm_context_window=llm_context_window,
+            llm_temperature=llm_temperature,
+        )
+    shared_punct_corrector = PunctuationCorrector() if not skip_punctuation else None
+    shared_formatter = TextFormatter() if not skip_format else None
 
     def run_task(cf):
         chunk_id = int(cf.stem)
@@ -1572,6 +1613,9 @@ def process_chunks_parallel(chunks_dir: Path, max_workers: int = 3,
             language_model_path=language_model_path,
             llm_context_window=llm_context_window,
             llm_temperature=llm_temperature,
+            spell_corrector=shared_spell_corrector,
+            punct_corrector=shared_punct_corrector,
+            formatter=shared_formatter,
         )
 
     succeeded, failed = skipped_chunks, []
@@ -1619,8 +1663,13 @@ def process_chunks_parallel(chunks_dir: Path, max_workers: int = 3,
             # 批量提交下一轮重试（仍走线程池，不阻塞）
             future_to_cf = {executor.submit(run_task, cf): cf for cf in next_round}
 
+    # 共享纠错器实例已按分片累计真实统计，直接读取（而非对各分片快照求和，避免重复计数）
+    agg_stats: Dict[str, int] = {}
+    if shared_spell_corrector is not None:
+        agg_stats = shared_spell_corrector.get_stats()
     print(f"[并行校对] 完成: 成功 {len(succeeded)}/{len(chunk_files)}, 失败 {len(failed)}")
-    return {"succeeded": sorted(succeeded), "failed": sorted(failed)}
+    return {"succeeded": sorted(succeeded), "failed": sorted(failed),
+            "spelling_stats": agg_stats}
 
 
 # ============================================================
@@ -2047,18 +2096,32 @@ def proofread(input_path: str, output_path: str,
               ad_patterns_file: Optional[str] = None,
               replace_rules: Optional[str] = None,
               resume: bool = False,
-              check_names: bool = False) -> None:
+              check_names: bool = False,
+              keep_blank_lines: bool = False,
+              keep_separators: bool = False,
+              residual_check: bool = True) -> None:
 
     if not os.path.exists(input_path):
         print(f"错误: 文件不存在 - {input_path}")
         sys.exit(1)
 
     file_size = os.path.getsize(input_path)
+    user_work_dir = work_dir
     if work_dir is None:
         hash_suffix = hashlib.md5(input_path.encode()).hexdigest()[:8]
         work_dir = f"/tmp/novel_proofreader_{hash_suffix}"
 
+    # 自定义工作目录安全校验：禁止指向系统关键目录，避免把 backup/chunks/hashes 写进去
+    if user_work_dir is not None:
+        _wd = Path(user_work_dir).resolve()
+        if _wd in (Path("/").resolve(), Path.home().resolve()):
+            print(f"错误: --work-dir 不能是系统关键目录 ({_wd})，请指定专用临时目录")
+            sys.exit(1)
+        print(f"[提示] 使用自定义工作目录: {work_dir}（将写入 backup/chunks/hashes 等文件）")
+
     tracker = IntegrityTracker(work_dir)
+    # 累计各路径下的真实错别字统计（来自 corrector.get_stats()），供质量评分使用
+    spelling_stats: Dict[str, int] = {}
     print(f"输入文件: {input_path} ({file_size / 1024:.1f} KB)")
     print(f"输出文件: {output_path}")
     print(f"工作目录: {work_dir}")
@@ -2084,11 +2147,12 @@ def proofread(input_path: str, output_path: str,
                 print("错误: LLM 纠错不可用（未提供 API Key/Base），且 pycorrector 未安装作为回退。")
                 print("  - 提供 Key: --llm-api-key <key> 或环境变量 LLM_API_KEY")
                 print("  - 提供 Base: --llm-api-base <url> 或环境变量 LLM_API_BASE")
-                print("  - 或安装回退: pip install pycorrector --break-system-packages")
+                print("  - 或安装回退（建议在虚拟环境中）: pip install pycorrector")
                 sys.exit(1)
 
     # 增量校对：文件未变则跳过
-    if incremental and check_incremental(input_path, work_dir):
+    # 注意：collapse_newlines 必须与主流程 fix_encoding 一致，否则 keep_blank_lines 时哈希不匹配
+    if incremental and check_incremental(input_path, work_dir, collapse_newlines=not keep_blank_lines):
         if os.path.exists(output_path):
             print(f"[增量校对] 输出文件已存在: {output_path}，直接复用")
             return
@@ -2127,7 +2191,7 @@ def proofread(input_path: str, output_path: str,
     # 步骤 1：编码检测与修复
     print("\n>>> 步骤 1/6: 编码检测与修复")
     encoding = detect_encoding(input_path)
-    text = fix_encoding(input_path, encoding)
+    text = fix_encoding(input_path, encoding, collapse_newlines=not keep_blank_lines)
     # 繁简转换：编码修复后、广告过滤前接入流水线
     text = convert_traditional_to_simplified(text)
     if not skip_backup:
@@ -2236,11 +2300,16 @@ def proofread(input_path: str, output_path: str,
     if not skip_ad_remove:
         print("\n>>> 步骤 2/6: 广告内容过滤")
         ad_whitelist_set = _load_ad_whitelist(ad_whitelist)
-        text = remove_ads(text, whitelist=ad_whitelist_set, custom_path=ad_patterns_file)
+        text = remove_ads(text, whitelist=ad_whitelist_set, custom_path=ad_patterns_file,
+                          remove_separators=not keep_separators)
         if not skip_backup:
             tracker.record_step("ads_removed", text, prev_step="encoding_fixed")
     else:
         print("\n>>> 步骤 2/6: 广告内容过滤 [已跳过]")
+
+    # 记录"广告过滤后"的文本，作为质量评分"内容完整"维度的基准
+    # （去广告会使字符数下降，不应被误判为内容丢失）
+    post_ad_text = text
 
     # 章节级增量校对：若启用增量且检测到章节结构，仅校对变化的章节
     _use_chapter_incremental = False
@@ -2272,7 +2341,7 @@ def proofread(input_path: str, output_path: str,
             corrected_dict: Dict[str, str] = {}
             for ci, (title, body) in enumerate(changed_chapters):
                 print(f"[章节增量] 校对第 {ci + 1}/{len(changed_chapters)} 章: {title[:30]}")
-                corrected_body, _ = _apply_corrections(
+                corrected_body, _cstats = _apply_corrections(
                     body, model=model, custom_confusion=custom_confusion,
                     proper_name_path=proper_name_path,
                     language_model_path=language_model_path,
@@ -2285,6 +2354,9 @@ def proofread(input_path: str, output_path: str,
                     skip_format=skip_format,
                 )
                 corrected_dict[title] = corrected_body
+                # 各章使用独立 corrector，统计需累加而非覆盖（否则只剩最后一章的统计）
+                for _k, _v in _cstats.get("spell", {}).items():
+                    spelling_stats[_k] = spelling_stats.get(_k, 0) + _v
 
             # 合并：未变化章节保留原文，变化章节使用纠错结果
             text = chapter_checker.merge_chapters(chapters, corrected_dict)
@@ -2325,7 +2397,7 @@ def proofread(input_path: str, output_path: str,
                     prev_final = "spellchecked"
                 else:
                     prev_final = "encoding_fixed"
-                tracker.record_step("final", text, prev_step=prev_final)
+                tracker.record_step("final", text, prev_step=prev_final, stats=spelling_stats)
                 tracker.save_hashes()
                 tracker.generate_report(output_path)
 
@@ -2357,6 +2429,7 @@ def proofread(input_path: str, output_path: str,
             # 步骤 5：合并
             print("\n>>> 步骤 5/6: 合并整合")
             text, failed_ids = merge_chunks(chunks_dir, text, chunks)
+            spelling_stats.update(result.get("spelling_stats", {}))
             if failed_ids:
                 print(f"[提示] 以下分片未纠错（回退原文）: {failed_ids}")
 
@@ -2380,7 +2453,7 @@ def proofread(input_path: str, output_path: str,
                     prev_final = "ads_removed"
                 else:
                     prev_final = "encoding_fixed"
-                tracker.record_step("final", text, prev_step=prev_final)
+                tracker.record_step("final", text, prev_step=prev_final, stats=spelling_stats)
                 tracker.save_hashes()
                 tracker.generate_report(output_path)
 
@@ -2403,9 +2476,11 @@ def proofread(input_path: str, output_path: str,
                     llm_temperature=llm_temperature,
                 )
                 text = corrector.correct_text(text)
+                spelling_stats.update(corrector.get_stats())
                 if not skip_backup:
                     tracker.record_step("spellchecked", text,
-                                        prev_step="ads_removed" if not skip_ad_remove else "encoding_fixed")
+                                        prev_step="ads_removed" if not skip_ad_remove else "encoding_fixed",
+                                        stats=corrector.get_stats())
             else:
                 print("\n>>> 步骤 3/6: 中文错别字纠错 [已跳过]")
 
@@ -2452,7 +2527,7 @@ def proofread(input_path: str, output_path: str,
                     prev_final = "ads_removed"
                 else:
                     prev_final = "encoding_fixed"
-                tracker.record_step("final", text, prev_step=prev_final)
+                tracker.record_step("final", text, prev_step=prev_final, stats=spelling_stats)
                 tracker.save_hashes()
                 tracker.generate_report(output_path)
 
@@ -2502,15 +2577,36 @@ def proofread(input_path: str, output_path: str,
     correction_stats: Dict[str, Any] = {"spell_errors": 0}
     if not skip_backup:
         try:
-            for step_name in ("spellchecked", "punctuation_fixed", "formatted"):
-                step_info = tracker.steps.get(step_name)
+            # 注意：tracker 的存储属性是 hashes（非 steps）；同时纳入 final 步骤以覆盖分片/增量模式
+            for step_name in ("spellchecked", "punctuation_fixed", "formatted", "final"):
+                step_info = tracker.hashes.get(step_name)
                 if step_info and isinstance(step_info, dict):
                     stats = step_info.get("stats", {})
                     if stats:
                         correction_stats.update(stats)
         except Exception:
             pass
-    quality = generate_quality_score(text, correction_stats, original_text, post_warnings)
+
+    # 残留错别字检测：对最终文本再跑一次检测，统计"纠正后仍存在"的错误数。
+    # 纠错成功的分片残留≈0；若某分片失败回退原文，此处能检出残留并反映到评分。
+    # 仅本地模型支持 detect_only；LLM 模式返回 []（信任其纠错）。可用 --no-residual-check 关闭。
+    residual_errors = 0
+    if residual_check and not skip_spellcheck and model != "llm":
+        try:
+            _detector = ChineseTextCorrector(
+                model=model, custom_confusion=custom_confusion,
+                proper_name_path=proper_name_path,
+                language_model_path=language_model_path,
+            )
+            residual_errors = len(_detector.detect_only(text))
+            print(f"[质量评分] 残留错别字检测: {residual_errors} 处")
+        except Exception as e:
+            print(f"[质量评分] 残留错别字检测失败（按 0 计）: {e}")
+            residual_errors = 0
+    correction_stats["residual_errors"] = residual_errors
+
+    quality = generate_quality_score(text, correction_stats, original_text, post_warnings,
+                                  baseline_text=post_ad_text)
     print(f"  总分: {quality['total_score']}/100")
     for dim, score in quality["dimensions"].items():
         print(f"    {dim}: {score}")
@@ -2660,7 +2756,8 @@ def check_name_consistency(text: str, name_table: Optional[str] = None) -> List[
 
 def generate_quality_score(text: str, correction_stats: Dict[str, Any],
                            original_text: str,
-                           post_warnings: Optional[List[str]] = None) -> Dict[str, Any]:
+                           post_warnings: Optional[List[str]] = None,
+                           baseline_text: Optional[str] = None) -> Dict[str, Any]:
     """生成纠错质量评分
 
     从五个维度评估纠错质量：
@@ -2680,17 +2777,22 @@ def generate_quality_score(text: str, correction_stats: Dict[str, Any],
         {"total_score", "dimensions", "suggestions"} 质量评分字典
     """
     suggestions: List[str] = []
+    # 完整性/错别字差异的基准：默认取原始文本，推荐传入"广告过滤后"的文本，
+    # 避免去广告导致的字符下降被误判为内容丢失
+    base_text = baseline_text if baseline_text is not None else original_text
 
-    # 维度1：错别字（30%）
-    spell_errors = correction_stats.get("spell_errors", 0)
-    # 如果没有显式统计，从文本差异估算纠错处数
-    if spell_errors == 0 and original_text != text:
-        import difflib
-        sm = difflib.SequenceMatcher(None, original_text, text)
-        spell_errors = sum(1 for tag, *_ in sm.get_opcodes() if tag != "equal")
-    spell_score = max(0, 100 - spell_errors * 2)
-    if spell_errors > 20:
-        suggestions.append(f"错别字纠正较多（{spell_errors}处），建议复核纠错准确性")
+    # 维度1：错别字（30%）—— 衡量"残留"错误（纠正后仍存在），而非"纠正了多少处"
+    # （纠正得多不应扣分；残留越多才说明纠错不彻底。residual_errors 由 proofread
+    #  对最终文本再跑一次检测得到；纠错成功的分片残留≈0，失败回退原文的分片会被检出）
+    residual_errors = correction_stats.get("residual_errors", 0)
+    spell_score = max(0, 100 - residual_errors * 5)
+    if residual_errors > 10:
+        suggestions.append(f"仍残留 {residual_errors} 处疑似错别字（可能部分分片纠错失败回退原文），"
+                           f"建议用更强模型或人工复核")
+    # 纠正数量仅作参考信息，不参与扣分（纠正得多不代表质量差）
+    corrections_applied = correction_stats.get("total_errors", 0)
+    if corrections_applied > 0:
+        print(f"[质量评分] 本次共纠正 {corrections_applied} 处错别字（不影响错别字维度得分）")
 
     # 维度2：标点规范（25%）
     en_punct = len(re.findall(r'(?<=[\u4e00-\u9fff])[,.?!;:]', text))
@@ -2708,8 +2810,8 @@ def generate_quality_score(text: str, correction_stats: Dict[str, Any],
     if abnormal_blank > 5:
         suggestions.append(f"存在 {abnormal_blank} 处异常空行，建议检查排版")
 
-    # 维度4：内容完整（20%）
-    orig_len = len(original_text)
+    # 维度4：内容完整（20%）—— 以 baseline_text（去广告后）为基准
+    orig_len = len(base_text)
     corr_len = len(text)
     if orig_len > 0:
         ratio = abs(corr_len - orig_len) / orig_len
@@ -2843,6 +2945,8 @@ def _load_yaml_config(config_path: str, args) -> Any:
             # 功能开关
             "dry_run": "dry_run", "diff": "diff", "incremental": "incremental",
             "resume": "resume", "check_names": "check_names",
+            "keep_blank_lines": "keep_blank_lines", "keep_separators": "keep_separators",
+            "no_residual_check": "no_residual_check",
             # 外部文件
             "ad_patterns_file": "ad_patterns_file", "replace_rules": "replace_rules",
             # 日志
@@ -2868,7 +2972,7 @@ def _load_yaml_config(config_path: str, args) -> Any:
 parser_defaults = {}
 
 
-def check_incremental(input_path: str, work_dir: str) -> bool:
+def check_incremental(input_path: str, work_dir: str, collapse_newlines: bool = True) -> bool:
     """增量校对：检查输入文件是否与上次相同
 
     使用 ChapterIncrementalChecker 进行章节级哈希比较：
@@ -2887,7 +2991,7 @@ def check_incremental(input_path: str, work_dir: str) -> bool:
     # 读取文件内容——使用与 proofread() 相同的编码检测，确保章节分割一致
     try:
         encoding = detect_encoding(input_path)
-        raw_text = fix_encoding(input_path, encoding)
+        raw_text = fix_encoding(input_path, encoding, collapse_newlines=collapse_newlines)
     except Exception:
         with open(input_path, "r", encoding="utf-8", errors="replace") as f:
             raw_text = f.read()
@@ -2971,11 +3075,18 @@ def batch_proofread(input_dir: str, output_dir: str, **kwargs) -> Dict[str, Any]
         print(f"\n{'=' * 60}")
         print(f"[批量校对] ({i}/{len(txt_files)}) {txt_file.name}")
         print(f"{'=' * 60}")
+        # 批量模式派生独立 work_dir：若用户显式指定了 work_dir，则每个文件
+        # 在其下建独立子目录，避免各文件的 backup/校验报告/章节哈希互相覆盖。
+        # （work_dir 为 None 时 proofread 会按输入文件 md5 自动派生，天然独立）
+        file_kwargs = dict(kwargs)
+        base_work_dir = file_kwargs.get("work_dir")
+        if base_work_dir:
+            file_kwargs["work_dir"] = str(Path(base_work_dir) / txt_file.stem)
         try:
             proofread(
                 input_path=str(txt_file),
                 output_path=str(out_file),
-                **kwargs,
+                **file_kwargs,
             )
             success_count += 1
             print(f"[批量校对] ✓ {txt_file.name} 校对完成")
@@ -3053,6 +3164,12 @@ def main():
                         help="断点续传：跳过 out/ 目录中已完成的非空分片，仅校对未完成的分片")
     parser.add_argument("--check-names", action="store_true",
                         help="校对后执行角色名一致性检查（检测编辑距离为1的相似人名）")
+    parser.add_argument("--keep-blank-lines", action="store_true",
+                        help="保留大段空行：不把连续 4+ 换行折叠为 2 个空行（默认折叠）")
+    parser.add_argument("--keep-separators", action="store_true",
+                        help="保留装饰分隔线（——、===、*** 等），默认当作广告分隔删除")
+    parser.add_argument("--no-residual-check", action="store_true",
+                        help="关闭残留错别字二次检测（默认开启，用于质量评分；大文件可关闭以提速）")
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
                         help="日志级别（默认: INFO）")
@@ -3113,6 +3230,9 @@ def main():
             replace_rules=args.replace_rules,
             resume=args.resume,
             check_names=args.check_names,
+            keep_blank_lines=args.keep_blank_lines,
+            keep_separators=args.keep_separators,
+            residual_check=not args.no_residual_check,
         )
         return
 
@@ -3151,6 +3271,9 @@ def main():
         replace_rules=args.replace_rules,
         resume=args.resume,
         check_names=args.check_names,
+        keep_blank_lines=args.keep_blank_lines,
+        keep_separators=args.keep_separators,
+        residual_check=not args.no_residual_check,
     )
 
 
