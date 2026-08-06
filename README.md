@@ -42,7 +42,7 @@ tqdm（可选，进度条显示）
 python scripts/novel_proofreader.py 小说.txt -o 小说_校对.txt --model llm --llm-api-key sk-xxx
 
 # 本地模型模式
-python scripts/novel_proofreader.py 小说.txt -o 小说_校对.txt --model local
+python scripts/novel_proofreader.py 小说.txt -o 小说_校对.txt --model macbert
 
 # 只检测不修改
 python scripts/novel_proofreader.py 小说.txt --dry-run
@@ -79,7 +79,7 @@ python scripts/novel_proofreader.py 小说.txt --log-level DEBUG --log-file proo
 |------|------|
 | `input` | 输入文件路径 |
 | `-o, --output` | 输出文件路径（默认：`<input>_proofread.txt`） |
-| `--model` | 纠错模型：`local` / `llm`（默认：`local`） |
+| `--model` | 纠错模型：`macbert`（默认/CPU）、`t5`、`kenlm`（轻量/CPU）、`qwen2.5`/`qwen3`/`gpt`（当前未实现本地加载，自动回退 MacBERT）、`llm`（大语言模型 API，推荐高精度） |
 | `--llm-api-key` | LLM API 密钥 |
 | `--llm-api-base` | LLM API 地址（默认：DeepSeek） |
 | `--llm-model` | LLM 模型名称（默认：`deepseek-chat`） |
@@ -106,6 +106,9 @@ python scripts/novel_proofreader.py 小说.txt --log-level DEBUG --log-file proo
 | `--log-level` | 日志级别（DEBUG/INFO/WARNING/ERROR） |
 | `--log-file` | 日志输出文件 |
 | `--config` | YAML 配置文件 |
+| `--keep-blank-lines` | 保留大段空行：不把连续 4+ 换行折叠为 2 个空行（默认折叠） |
+| `--keep-separators` | 保留装饰分隔线（——、===、*** 等），默认当作广告分隔删除 |
+| `--no-residual-check` | 关闭质量评分的残留错别字二次检测（默认开启；大文件可关闭提速） |
 
 ## 处理流程
 

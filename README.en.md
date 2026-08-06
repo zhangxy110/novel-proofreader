@@ -42,7 +42,7 @@ tqdm (optional, progress bar)
 python scripts/novel_proofreader.py novel.txt -o novel_proofread.txt --model llm --llm-api-key sk-xxx
 
 # Local model mode
-python scripts/novel_proofreader.py novel.txt -o novel_proofread.txt --model local
+python scripts/novel_proofreader.py novel.txt -o novel_proofread.txt --model macbert
 
 # Detect only, no modifications
 python scripts/novel_proofreader.py novel.txt --dry-run
@@ -79,7 +79,7 @@ python scripts/novel_proofreader.py novel.txt --log-level DEBUG --log-file proof
 |------|------|
 | `input` | Input file path |
 | `-o, --output` | Output file path (default: `<input>_proofread.txt`) |
-| `--model` | Correction model: `local` / `llm` (default: `local`) |
+| `--model` | Correction model: `macbert` (default/CPU), `t5`, `kenlm` (lightweight/CPU), `qwen2.5`/`qwen3`/`gpt` (local loading not yet implemented, auto-fallback to MacBERT), `llm` (LLM API, recommended for high accuracy) |
 | `--llm-api-key` | LLM API key |
 | `--llm-api-base` | LLM API base URL (default: DeepSeek) |
 | `--llm-model` | LLM model name (default: `deepseek-chat`) |
@@ -106,6 +106,9 @@ python scripts/novel_proofreader.py novel.txt --log-level DEBUG --log-file proof
 | `--log-level` | Log level (DEBUG/INFO/WARNING/ERROR) |
 | `--log-file` | Log output file |
 | `--config` | YAML config file |
+| `--keep-blank-lines` | Preserve large blank-line blocks: do not collapse 4+ consecutive newlines into 2 (collapsing is the default) |
+| `--keep-separators` | Keep decorative separator lines (——, ===, *** etc.); by default they are removed as ad separators |
+| `--no-residual-check` | Disable the quality score's residual-typo second-pass detection (enabled by default; disable for large files to speed up) |
 
 ## Pipeline
 

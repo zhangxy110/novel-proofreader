@@ -42,7 +42,7 @@ tqdm（オプション、プログレスバー）
 python scripts/novel_proofreader.py 小説.txt -o 小説_校正済.txt --model llm --llm-api-key sk-xxx
 
 # ローカルモデルモード
-python scripts/novel_proofreader.py 小説.txt -o 小説_校正済.txt --model local
+python scripts/novel_proofreader.py 小説.txt -o 小説_校正済.txt --model macbert
 
 # 検出のみ（修正なし）
 python scripts/novel_proofreader.py 小説.txt --dry-run
@@ -79,7 +79,7 @@ python scripts/novel_proofreader.py 小説.txt --log-level DEBUG --log-file proo
 |------|------|
 | `input` | 入力ファイルパス |
 | `-o, --output` | 出力ファイルパス（デフォルト: `<input>_proofread.txt`） |
-| `--model` | 訂正モデル: `local` / `llm`（デフォルト: `local`） |
+| `--model` | 訂正モデル: `macbert`（デフォルト/CPU）、`t5`、`kenlm`（軽量/CPU）、`qwen2.5`/`qwen3`/`gpt`（ローカル読み込みは未実装、自動的に MacBERT にフォールバック）、`llm`（大規模言語モデル API、高精度推奨） |
 | `--llm-api-key` | LLM API キー |
 | `--llm-api-base` | LLM API ベース URL（デフォルト: DeepSeek） |
 | `--llm-model` | LLM モデル名（デフォルト: `deepseek-chat`） |
@@ -106,6 +106,9 @@ python scripts/novel_proofreader.py 小説.txt --log-level DEBUG --log-file proo
 | `--log-level` | ログレベル（DEBUG/INFO/WARNING/ERROR） |
 | `--log-file` | ログ出力ファイル |
 | `--config` | YAML 設定ファイル |
+| `--keep-blank-lines` | 大量の空行ブロックを保持：連続する 4 行以上の改行を 2 行に折りたたまない（デフォルトは折りたたむ） |
+| `--keep-separators` | 装飾的な区切り線（——、===、*** など）を保持；デフォルトでは広告区切りとして削除される |
+| `--no-residual-check` | 品質スコアの残留誤字二次検出を無効化（デフォルト有効；大きなファイルの高速化に無効化可） |
 
 ## 処理パイプライン
 
